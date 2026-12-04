@@ -21,8 +21,8 @@ spot. A lens with no ring (a beam narrower than its aperture), or whose ring doe
 not converge, goes back to where it was and its IN_SET is left as it is: the centroid moves
 about 4 px per mm of lens against 10 px of frame-to-frame jitter at the hutch, too little to
 align on.
-Where the ring should be comes from the optics: its size from the lens's aperture, energy and
-distance to DG2, and how far it moves per mm of lens (thin lenses, rays through the aperture's
+Where the ring should be comes from the optics: its size from the lens's aperture (a stack's is
+its lenslets'), energy and distance to DG2, and how far it moves per mm of lens (thin lenses, rays through the aperture's
 edges). The candidates are the circles of that size in the image divided by one with all lenses
 out, which leaves only what the lens changed: a matched filter on its thin dark and bright lines.
 The lens then steps in x and in y; the ring is the candidate that moved as the optics says. Fixed
@@ -181,9 +181,18 @@ DG2_Z = 397.095  # m, DG2's YAG in tfs z (source at 0): LCLS z 1021.74 m
 DG2_PIXEL = 3.76e-6  # m on the YAG per camera pixel: the size and the motion of the 2026-11-16 rings
 
 
+# Lenslets in the TFS stacks that are not one lens of their radius: TFS 04, 06 and 07 are 2, 4 and 8 lenslets of
+# 500 um (MFX transfocator CRL reference, lens inventory). Inferred, as no single lens of 250, 125 or 62.5 um
+# exists; 07's is unconfirmed.
+LENSLETS = {"tfs_04": 2, "tfs_06": 4, "tfs_07": 8}
+
+
 def _aperture(lens):
-    """A TFS lens's aperture radius [m]: 2 R0 = 63.2 um sqrt(R [um]), Confluence's "Working Transfocator Combinations"."""
-    return 31.6e-6 * np.sqrt(float(lens.radius))
+    """
+    A TFS lens's aperture radius [m]: 2 R0 = 63.2 um sqrt(R [um]) for each lenslet, Confluence's "Working Transfocator
+    Combinations". A stack of N lenslets of radius N R_eff has sqrt(N) times the aperture of one lens of R_eff.
+    """
+    return 31.6e-6 * np.sqrt(float(lens.radius) * LENSLETS.get(lens.attr_name, 1))
 
 
 def _ray(lenses, energy, slope, offsets):
