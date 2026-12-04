@@ -18,9 +18,10 @@ Ring method: the edge of a lens's aperture casts a thin ring on DG2, dark or bri
 ring moves with the lens, much more than the centroid does (tfs_06 x: about
 270 px/mm against 4 px/mm). Move the lens until the ring is centered on the
 spot. A lens with no ring (a beam narrower than its aperture), or whose ring does
-not converge, goes back to where it was and its IN_SET is left as it is: the centroid moves
-about 4 px per mm of lens against 10 px of frame-to-frame jitter at the hutch, too little to
-align on.
+not converge, goes back to where it was and is aligned on the centroid instead if it moves the
+centroid enough: each centroid is the mean of 50 frames and each step is 0.2 mm (tfs_08 with
+tfs_06 in: 20-30 px per step). One that moves it less than 10 px per step keeps its IN_SET:
+tfs_06 moves it about 4 px per mm of lens, against 10 px of frame-to-frame jitter at the hutch.
 Where the ring should be comes from the optics: its size from the lens's aperture (a stack's is
 its lenslets'), energy and distance to DG2, and how far it moves per mm of lens (thin lenses, rays through the aperture's
 edges). The candidates are the circles of that size in the image divided by one with all lenses
@@ -578,6 +579,47 @@ def _align_centroid(lens, camera, spot, step=0.02, iterations=3, max_move=0.2, e
     print(f"{lens.attr_name}: x {_readback(lens.x):.4f}, y {_readback(lens.y):.4f}")
 
 
+def _centroid_fallback(lens, camera, target, step=0.2, frames=SPOT_FRAMES, min_shift_px=10.0, iterations=6,
+                       max_move=0.2, tolerance_px=2.0):
+    """
+    Move `lens` until the centroid is on `target`, the centroid without it (the spot, or with its partners alone),
+    for a lens whose ring was not found or did not converge. Each centroid is the mean of `frames` frames: one
+    frame's jumps 10 px at the hutch. Each motor first steps `step` mm and back, so the centroid moves well past
+    that noise: tfs_08 with tfs_06 in moved it 95-145 px/mm on 2026-11-20, 20-30 px per 0.2 mm, where
+    _align_centroid's 0.02 mm moves it less than the noise. A lens that moves it less than `min_shift_px` per step
+    (tfs_06: about 4 px/mm) is left where it was. Returns True if the centroid ends within `tolerance_px` of
+    `target`; otherwise the lens goes back to where it started.
+    """
+    motors = [lens.x, lens.y]
+    start = [_readback(motor) for motor in motors]
+    centroid = _centroid(_fresh_image(camera, frames))
+    gains = []
+    for axis, motor in enumerate(motors):
+        moved = _step_by(motor, step)
+        gains.append((_centroid(_fresh_image(camera, frames))[axis] - centroid[axis]) / moved)
+        _move(motor, start[axis])
+    print(f"{lens.attr_name}: centroid fallback, the centroid moves {gains[0]:.0f}, {gains[1]:.0f} px/mm")
+    if min(abs(gain) * step for gain in gains) < min_shift_px:
+        print(f"{lens.attr_name}: too little to align on, left at x {start[0]:.4f}, y {start[1]:.4f}")
+        return False
+    for _ in range(iterations):
+        error = target - centroid
+        if np.all(np.abs(error) < tolerance_px):
+            break
+        for axis, motor in enumerate(motors):
+            _move(motor, _readback(motor) + np.clip(error[axis] / gains[axis], -max_move, max_move))
+        centroid = _centroid(_fresh_image(camera, frames))
+        if np.hypot(*(target - centroid)) > np.hypot(*error) + tolerance_px:  # further off: near the aperture's edge
+            break
+    if np.all(np.abs(target - centroid) < tolerance_px):
+        print(f"{lens.attr_name}: centroid on the target, x {_readback(lens.x):.4f}, y {_readback(lens.y):.4f}")
+        return True
+    for axis, motor in enumerate(motors):
+        _move(motor, start[axis])
+    print(f"{lens.attr_name}: centroid did not converge, back to x {start[0]:.4f}, y {start[1]:.4f}")
+    return False
+
+
 # -- ring method --------------------------------------------------------------------------------
 
 
@@ -714,24 +756,27 @@ def _ring_steps(lens, camera, spot, ring, gains, iterations=6, max_move=0.2, tol
 
 
 def _align_ring(lens, camera, spot, step=0.05, iterations=6, max_move=0.2, tolerance_px=1.0, accept_px=3.0,
-                expect=None):
+                expect=None, fallback=None):
     """
     Move `lens` until its ring (_pick_ring, with `expect`) is where it should be: on `spot` for its own ring,
     where a partner's ring was without it. Distances in mm. Returns True if the ring ends within `accept_px`
-    of there. Otherwise (no ring, or one that does not converge) the lens goes back to where it started and
-    it returns False.
+    of there. Otherwise (no ring, or one that does not converge) the lens goes back to where it started and,
+    given `fallback` (the centroid without the lens), is aligned on the centroid (_centroid_fallback); it
+    returns whether that worked, or False.
     """
     start = _readback(lens.x), _readback(lens.y)
-    ring, gains, find, spot = _pick_ring(lens, camera, step, **expect)
+    ring = gains = None
+    if expect["targets"]:
+        ring, gains, find, spot = _pick_ring(lens, camera, step, **expect)
     if ring is None or 0 in gains:
         print(f"{lens.attr_name}: no ring")
-        return False
+        return fallback is not None and _centroid_fallback(lens, camera, fallback)
     ring = _ring_steps(lens, camera, spot, ring, gains, iterations, max_move, tolerance_px, find)
     if ring is None or np.any(np.abs(spot - ring[:2]) > accept_px):
         _move(lens.x, start[0])
         _move(lens.y, start[1])
         print(f"{lens.attr_name}: ring did not converge, back to x {start[0]:.4f}, y {start[1]:.4f}")
-        return False
+        return fallback is not None and _centroid_fallback(lens, camera, fallback)
     print(f"{lens.attr_name}: ring at ({ring[0]:.1f}, {ring[1]:.1f}), x {_readback(lens.x):.4f}, "
           f"y {_readback(lens.y):.4f}")
     return True
@@ -806,27 +851,31 @@ def _align_lenses(tfs, lenses, camera, method, write_in_set, partners, ask, **kw
         aligned = {}
         for lens, partners in plan:
             expect = dict(reference=reference, targets={lens: spot}, lenses=[lens], energy=energy, ask=ask)
-            options = {}
+            options, fallback = {}, spot  # fallback: the centroid without the lens, for _centroid_fallback
             if partners:
                 _together(lambda partner: _put_back({partner: aligned[partner]}), list(partners))
-                # where each partner's ring is without the lens: they were just aligned on the spot
-                image, targets = _fresh_image(camera, SPOT_FRAMES // 5), {}
+                # where each partner's ring, and the centroid, are without the lens: they were just aligned on the spot
+                image, targets = _fresh_image(camera, SPOT_FRAMES), {}
+                fallback = _centroid(image)
                 for partner in partners:
                     radius, _ = _expected_ring(partner, partner, list(partners), energy)
                     ring = _find_ring(image, reference, (0.9 * radius, 1.1 * radius), spot, within=0.5 * radius)
                     if ring is not None:
                         targets[partner] = ring[:2]
                         print(f"{partner.attr_name}'s ring at ({ring[0]:.1f}, {ring[1]:.1f}) without {lens.attr_name}")
-                if not targets:  # not aligned: its x as it is and its old IN_SET
+                if not targets:
                     print(f"{lens.attr_name}: no partner ring to align on")
-                    aligned[lens] = _readback(lens.x), before[lens][0]
-                    _together(_remove, list(partners))
-                    continue
+                    if method != "ring":  # not aligned: its x as it is and its old IN_SET
+                        aligned[lens] = _readback(lens.x), before[lens][0]
+                        _together(_remove, list(partners))
+                        continue
                 # the lens shrinks a partner's ring and moves it about L/f as much as the lens, so a
                 # bigger step and a tighter tolerance than a ring of its own
                 expect.update(targets=targets, lenses=[*partners, lens])
                 if method == "ring":
                     options = dict(step=0.2, tolerance_px=0.5, accept_px=1.5)
+            if method == "ring":
+                options["fallback"] = fallback
             _insert(lens)
             ok = align(lens, camera, spot, expect=expect, **{**options, **kwargs}) is not False
             aligned[lens] = _readback(lens.x), _readback(lens.y) if ok else before[lens][0]  # not aligned: old IN_SET
