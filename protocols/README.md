@@ -77,3 +77,18 @@ Worst lens offset after centering, vs misalignment (DG2, median of 3 noise repea
 after 100 µm, the ring method stays at 2–5 µm up to 500 µm.
 
 ![Ring method vs baseline, misalignment](../analysis/figures/compare_DG2_misalignment.png)
+
+## 3. The beamline's ring method, fixed: `align.py`
+
+`tfs/align.py` from pcdshub/mfx (fed1e45, PR #322), the ring method run at the 2026-11-20 beamtime, with two fixes
+from the analysis of that beamtime ([analysis/beamtime/README.md](../analysis/beamtime/README.md)):
+
+1. **A stack's aperture is its lenslets'** (`LENSLETS`, `_aperture()`). TFS 04, 06 and 07 are stacks of 2, 4 and 8
+   lenslets of 500 µm, so their rings are √N times the size `align.py` expected: tfs_04 128 → 181 px, tfs_06
+   87 → 175 px. tfs_08's target is tfs_06's ring.
+2. **Fall back on the centroid** (`_centroid_fallback()`) when no ring is found or the ring does not converge. It
+   only applies if the lens moves the centroid by at least 10 px per 0.2 mm step. Each centroid is the mean of 50
+   frames. tfs_08 qualifies; tfs_06 (about 4 px/mm) does not.
+
+It needs MFX's EPICS PVs, so it runs in hutch-python, not on the twin. Each fix is one commit, a diff against the
+file as it ran.
